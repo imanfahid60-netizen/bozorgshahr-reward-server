@@ -7,7 +7,20 @@ const crypto = require("crypto");
 
 const app = express();
 
-app.use(cors());
+// سرور پشت پراکسی Render اجرا می‌شود؛ هدرهای غیرضروری را ارسال نکن.
+app.disable("x-powered-by");
+
+// اجازه درخواست از مبدأهای مختلف (وب‌سایت، فایل بازی و مرورگرهای موبایل).
+// عمداً credentials فعال نشده تا با دسترسی عمومی و توکن Bearer سازگار بماند.
+const corsOptions = {
+  origin: true,
+  methods: ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+  allowedHeaders: ["Content-Type", "Authorization", "Accept", "X-Requested-With"],
+  optionsSuccessStatus: 204,
+  maxAge: 86400,
+  preflightContinue: false
+};
+app.use(cors(corsOptions));
 app.use(express.json({ limit: "100kb" }));
 
 const PORT = process.env.PORT || 3000;
@@ -25,7 +38,19 @@ const pool = new Pool({
   connectionString: DATABASE_URL,
   ssl: process.env.DATABASE_SSL === "disable"
     ? false
-    : { rejectUnauthorized: false }
+    : { rejectUnauthorized: false },
+  // جلوگیری از معطل ماندن بی‌پایان درخواست‌ها هنگام اختلال پایگاه داده
+  max: 10,
+  idleTimeoutMillis: 30000,
+  connectionTimeoutMillis: 15000,
+  keepAlive: true,
+  keepAliveInitialDelayMillis: 10000,
+  query_timeout: 30000
+});
+
+// خطای اتصال یک اتصالِ بیکار نباید باعث خاموش شدن ناگهانی فرایند شود.
+pool.on("error", (error) => {
+  console.error("Unexpected idle database client error:", error);
 });
 
 // Initialize database without deleting existing data.
@@ -222,20 +247,39 @@ app.get("/", (req, res) => {
   res.json({
     name: "Bozorgshahr Server",
     status: "online",
-    version: "1.4.0"
+    version: "1.4.1"
   });
 });
 
+// زنده بودن خودِ سرور؛ این مسیر به پایگاه داده وابسته نیست و برای
+// بررسی اولیه اتصال از شبکه‌های مختلف مناسب‌تر است.
+app.get("/health/live", (req, res) => {
+  res.set("Cache-Control", "no-store");
+  res.status(200).json({
+    status: "ok",
+    server: "online",
+    version: "1.4.1"
+  });
+});
+
+// سلامت کامل سرویس؛ علاوه بر سرور، اتصال پایگاه داده را هم آزمایش می‌کند.
 app.get("/health", async (req, res, next) => {
+  res.set("Cache-Control", "no-store");
   try {
     await pool.query("SELECT 1");
-
-    res.json({
+    res.status(200).json({
       status: "ok",
-      database: "connected"
+      server: "online",
+      database: "connected",
+      version: "1.4.1"
     });
   } catch (error) {
-    next(error);
+    console.error("Health check database error:", error.message);
+    res.status(503).json({
+      status: "degraded",
+      server: "online",
+      database: "unavailable"
+    });
   }
 });
 
@@ -554,7 +598,7 @@ app.get(
   requireAuth,
   requireAdmin,
   async (req, res, next) => {
-    try {
+        try {
       const result = await pool.query(
         "SELECT * FROM players WHERE username = $1",
         [String(req.params.username).toLowerCase()]
@@ -574,6 +618,7 @@ app.get(
     }
   }
 );
+
 // Admin: edit a player's game values
 app.patch(
   "/api/admin/players/:id",
@@ -1133,9 +1178,14 @@ async function startServer() {
   try {
     await initializeDatabase();
 
-    app.listen(PORT, () => {
+    const server = app.listen(PORT, () => {
       console.log(`Bozorgshahr server listening on ${PORT}`);
     });
+
+    // تنظیم ارتباط پایدارتر بین پراکسی میزبانی و برنامه
+    server.keepAliveTimeout = 65000;
+    server.headersTimeout = 66000;
+    server.requestTimeout = 30000;
   } catch (error) {
     console.error("Could not start server:", error);
     process.exit(1);
